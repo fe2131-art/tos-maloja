@@ -1,0 +1,96 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Maloja 3.2.12: self-hosted music scrobble database, single
+    # container on port 42010. Packaged unmodified from the
+    # official krateng/maloja Docker Hub image, version pinned
+    # 3.2.12 for amd64 and arm64 (verified from the Docker Hub
+    # API: amd64 sha256:63ae7c5e8d1424d25eadc74..., arm64
+    # sha256:91f80ca61d6d0929eb5ee20...), not latest. Licence:
+    # GPL-3.0 (upstream LICENSE bundled verbatim as
+    # upstream-LICENSE.txt). This package is not affiliated with
+    # or endorsed by the Maloja project (krateng). Upstream says
+    # Maloja only receives security updates; 3.2.12 is the
+    # latest stable version (2026-12-04).
+    image: krateng/maloja:3.2.12
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Web UI only: <NAS>:18768 (42010 inside the container, the
+    # only published port). WARNING: public statistics pages need
+    # no login by design. Keep port 18768 on a trusted LAN only,
+    # never expose it directly to the internet (see the .lang).
+    ports:
+      - "18768:42010"
+    # App data folder: MALOJA_DATA_DIRECTORY collapses config,
+    # state, cache and logs under /data (SQLite malojadb.sqlite
+    # and auth.sqlite, settings.ini, apikeys.yml, images). One
+    # volume holds everything, so a restart keeps all data.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+    # MALOJA_DATA_DIRECTORY=/data points all Maloja folders at
+    # the mounted volume. MALOJA_SKIP_SETUP=yes and
+    # MALOJA_CONTAINER=yes are also image defaults, stated here
+    # explicitly. No PUID/PGID: the entrypoint below bypasses
+    # the s6 init that reads them, and the server runs directly
+    # as uid/gid 1000:1000 (see user below).
+    environment:
+      - MALOJA_DATA_DIRECTORY=/data
+      - MALOJA_SKIP_SETUP=yes
+      - MALOJA_CONTAINER=yes
+    # Non-root by design: the image ships no USER directive and
+    # its s6 init would run the app as root with the shipped
+    # PUID=0/PGID=0 defaults, so this package bypasses /init and
+    # runs the single Python process directly as 1000:1000.
+    # No root phase exists at any point and no root exemption
+    # is needed. The wrapper below also generates the admin
+    # password and the scrobble API key on first start.
+    user: "1000:1000"
+    # Entrypoint wrapper (no shell, no dollar signs, so the TOS
+    # installer cannot mis-expand anything): on first start,
+    # generate the admin password (48 hex chars) and store it
+    # as /data/admin-password.txt (mode 600), generate the
+    # scrobble API key (64 chars) and store it as
+    # /data/apikeys.yml (mode 600, doreah KeyStore YAML dict
+    # format), then pass the password to Maloja through
+    # MALOJA_FORCE_PASSWORD and exec the server. Upstream would
+    # otherwise print both secrets to the container log on
+    # first start (setup.py); the wrapper keeps them out of the
+    # log and in the app data folder, where the owner can read
+    # them. On later starts the stored values are reused, so
+    # the password and key survive restarts and upgrades.
+    # To change the password, edit admin-password.txt (or
+    # delete it to regenerate) and restart the container.
+    entrypoint:
+      - /venv/bin/python
+      - -c
+      - |
+        import os, secrets, pathlib, string
+        data = pathlib.Path("/data")
+        pwfile = data / "admin-password.txt"
+        if not pwfile.exists() or pwfile.stat().st_size == 0:
+            pwfile.write_text(secrets.token_hex(24))
+            os.chmod(pwfile, 0o600)
+        keyfile = data / "apikeys.yml"
+        if not keyfile.exists() or keyfile.stat().st_size == 0:
+            alphabet = string.ascii_letters + string.digits
+            key = "".join(secrets.choice(alphabet) for _ in range(64))
+            keyfile.write_text("default: " + key + "\n")
+            os.chmod(keyfile, 0o600)
+        os.environ["MALOJA_FORCE_PASSWORD"] = pwfile.read_text().strip()
+        os.execv("/venv/bin/python", ["python", "-m", "maloja", "run"])
+    # Healthcheck: the image has no HEALTHCHECK, so this package
+    # probes the native API serverinfo endpoint with the image's
+    # own wget. It answers 200 with version 3.2.12 once the
+    # server is up; it needs no account.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:42010/apis/mlj_1/serverinfo || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 18768
+    protocol: http
